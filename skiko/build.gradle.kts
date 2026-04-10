@@ -2,12 +2,14 @@
 
 import com.android.build.gradle.LibraryExtension
 import com.android.build.gradle.LibraryPlugin
+import org.gradle.api.Action
 import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 import org.gradle.crypto.checksum.Checksum
 import org.jetbrains.compose.internal.publishing.MavenCentralProperties
 import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.dsl.KotlinJsCompile
+import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompilationTask
 import org.jetbrains.kotlin.gradle.tasks.KotlinNativeCompile
 import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
@@ -54,6 +56,7 @@ allprojects {
 }
 
 repositories {
+    maven { url = uri("E:/maven") }
     mavenCentral()
     google()
 }
@@ -154,6 +157,28 @@ kotlin {
     if (supportNativeLinux) {
         skikoProjectContext.configureNativeTarget(OS.Linux, Arch.X64, linuxX64())
         skikoProjectContext.configureNativeTarget(OS.Linux, Arch.Arm64, linuxArm64())
+    }
+    if (supportNativeWindows) {
+        @Suppress("UNCHECKED_CAST")
+        val msvcTarget = run {
+            val methods = this::class.java.methods.filter { it.name == "msvcX64" }
+            val method = methods.firstOrNull { it.parameterCount == 0 }
+                ?: methods.firstOrNull { it.parameterTypes.contentEquals(arrayOf(String::class.java)) }
+                ?: methods.firstOrNull {
+                    it.parameterCount == 2 &&
+                            it.parameterTypes[0] == String::class.java &&
+                            Action::class.java.isAssignableFrom(it.parameterTypes[1])
+                }
+                ?: error("Kotlin target factory 'msvcX64' is unavailable. Please use a Kotlin Gradle Plugin build that provides msvcX64.")
+
+            when (method.parameterCount) {
+                0 -> method.invoke(this)
+                1 -> method.invoke(this, "msvcX64")
+                2 -> method.invoke(this, "msvcX64", Action<KotlinNativeTarget> { })
+                else -> error("Unsupported msvcX64 factory signature: $method")
+            } as KotlinNativeTarget
+        }
+        skikoProjectContext.configureNativeTarget(OS.Windows, Arch.X64, msvcTarget)
     }
     if (supportNativeIosArm64) {
         skikoProjectContext.configureNativeTarget(OS.IOS, Arch.Arm64, iosArm64())

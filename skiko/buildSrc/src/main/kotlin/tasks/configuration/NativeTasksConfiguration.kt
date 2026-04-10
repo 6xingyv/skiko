@@ -149,6 +149,18 @@ fun SkikoProjectContext.compileNativeBridgesTask(
                 }
                 flags.set(linuxFlags)
             }
+            OS.Windows -> {
+                val targetArgs = if (arch == Arch.Arm64) arrayOf("/clang:--target=arm64-windows") else arrayOf()
+                flags.set(listOf(
+                    "/nologo",
+                    "/utf-8",
+                    "/GR-",
+                    "/FS",
+                    *buildType.winCompilerFlags,
+                    *targetArgs,
+                    *skiaPreprocessorFlags(OS.Windows, buildType),
+                ))
+            }
             else -> throw GradleException("$os not yet supported")
         }
 
@@ -231,9 +243,31 @@ fun SkikoProjectContext.configureNativeTarget(os: OS, arch: Arch, target: Kotlin
 
     val bridgesLibrary = layout.buildDirectory.file("nativeBridges/static/$targetString/skiko-native-bridges-$targetString.a")
     val bridgesLibraryPath = bridgesLibrary.get().asFile.absolutePath
-    val allLibraries = skiaStaticLibraries(skiaDir, targetString, buildType) + bridgesLibraryPath
 
     val skiaBinDir = "$skiaDir/out/${buildType.id}-$targetString"
+    val allLibraries = when (os) {
+        OS.Windows -> listOf(
+            "skresources.lib",
+            "skparagraph.lib",
+            "skia.lib",
+            "icu.lib",
+            "jsonreader.lib",
+            "skottie.lib",
+            "svg.lib",
+            "libpng.lib",
+            "libwebp_sse41.lib",
+            "sksg.lib",
+            "skunicode_core.lib",
+            "skunicode_icu.lib",
+            "libwebp.lib",
+            "harfbuzz.lib",
+            "expat.lib",
+            "zlib.lib",
+            "libjpeg.lib",
+            "skshaper.lib",
+        ).map { "$skiaBinDir/$it" } + bridgesLibraryPath
+        else -> skiaStaticLibraries(skiaDir, targetString, buildType) + bridgesLibraryPath
+    }
     val linkerFlags = when (os) {
         OS.MacOS -> {
             val macFrameworks = listOfFrameworks("Metal", "CoreGraphics", "CoreText", "CoreServices")
@@ -277,6 +311,26 @@ fun SkikoProjectContext.configureNativeTarget(os: OS, arch: Arch, target: Kotlin
                 // ARM GNU toolchain sysroot paths
                 options.add(0, "-L/opt/arm-gnu-toolchain/aarch64-none-linux-gnu/libc/lib64")
                 options.add(1, "-L/opt/arm-gnu-toolchain/aarch64-none-linux-gnu/libc/usr/lib64")
+            }
+            mutableListOfLinkerOptions(options)
+        }
+        OS.Windows -> {
+            val options = mutableListOf<String>().apply {
+                addAll(
+                    listOf(
+                        "/NOLOGO",
+                        "/ignore:4217",
+                        "Advapi32.lib",
+                        "gdi32.lib",
+                        "Dwmapi.lib",
+                        "ole32.lib",
+                        "Propsys.lib",
+                        "shcore.lib",
+                        "Shlwapi.lib",
+                        "user32.lib",
+                    )
+                )
+                if (buildType == SkiaBuildType.DEBUG) add("dxgi.lib")
             }
             mutableListOfLinkerOptions(options)
         }
@@ -324,6 +378,10 @@ fun SkikoProjectContext.configureNativeTarget(os: OS, arch: Arch, target: Kotlin
             OS.Linux -> {
                 executable = if (arch == Arch.Arm64 && hostArch != Arch.Arm64) "aarch64-linux-gnu-ar" else "ar"
                 argumentProviders.add { listOf("-crs", staticLib) }
+            }
+            OS.Windows -> {
+                executable = "llvm-ar"
+                argumentProviders.add { listOf("rcs", staticLib) }
             }
             OS.MacOS, OS.IOS, OS.TVOS -> {
                 executable = "libtool"
