@@ -59,6 +59,9 @@ object SkikoProperties {
         return getProperty("skiko.rendering.linux.waitForFrameVsyncOnRedrawImmediately")?.toBoolean() ?: false
     }
 
+    val direct3DSynchronousLiveResize: Boolean get() =
+        getProperty("skiko.rendering.windows.direct3DSynchronousLiveResize")?.toBoolean() ?: false
+
     /**
      * Is experimental ANGLE renderer API enabled (https://skia.org/docs/user/special/angle/).
      *

@@ -6,10 +6,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.jetbrains.skia.*
 import org.jetbrains.skiko.internal.fastForEach
+import org.jetbrains.skiko.redrawer.Direct3DRedrawer
 import org.jetbrains.skiko.redrawer.Redrawer
 import org.jetbrains.skiko.redrawer.RedrawerManager
 import java.awt.Color
 import java.awt.Component
+import java.awt.Dimension
 import java.awt.Graphics
 import java.awt.Point
 import java.awt.event.*
@@ -111,8 +113,7 @@ actual open class SkiaLayer internal constructor(
                 @Suppress("DEPRECATION")
                 super.reshape(x, y, width, height)
 
-                redrawer?.syncBounds()
-                redrawer?.needRender(throttledToVsync = false)
+                redrawer?.onPlatformComponentResized()
             }
 
             override fun getInputMethodRequests(): InputMethodRequests? {
@@ -344,6 +345,7 @@ actual open class SkiaLayer internal constructor(
         defaultRenderApi = properties.renderApi,
         redrawerFactory = { renderApi, oldRedrawer ->
             oldRedrawer?.dispose()
+            putClientProperty("org.jetbrains.skiko.direct3d.compositionStatus.v1", null)
             renderFactory.createRedrawer(this, renderApi, analytics, properties).also {
                 it.syncBounds()
             }
@@ -420,7 +422,7 @@ actual open class SkiaLayer internal constructor(
         //
         // Calling redraw during layout might break software renderers,
         // so apply this fix only for the Direct3D case.
-        if (renderApi == GraphicsApi.DIRECT3D && isShowing) {
+        if (isShowing && (redrawer as? Direct3DRedrawer)?.isHandlingLiveResizeNow == false) {
             redrawer?.syncBounds()
             redrawer?.renderImmediately()
         }
@@ -591,9 +593,12 @@ actual open class SkiaLayer internal constructor(
         redrawer?.renderImmediately()
     }
 
-    internal fun update(nanoTime: Long) {
+    internal fun update(nanoTime: Long) = update(nanoTime, forcedSize = null)
+
+    internal fun update(nanoTime: Long, forcedSize: Dimension?) {
         check(isEventDispatchThread()) { "Method should be called from AWT event dispatch thread" }
         check(!isDisposed) { "SkiaLayer is disposed" }
+        if (isRendering) return
 
         checkContentScale()
         FrameWatcher.nextFrame()
@@ -603,8 +608,8 @@ actual open class SkiaLayer internal constructor(
         // https://github.com/JetBrains/compose-multiplatform/blob/e4e2d329709cded91a09cc612d4defbce37aad96/benchmarks/multiplatform/benchmarks/src/commonMain/kotlin/MeasureComposable.kt#L151 as well
 
         val contentScale = this.contentScale
-        val pictureWidth = (backedLayer.width * contentScale).coerceAtLeast(0f)
-        val pictureHeight = (backedLayer.height * contentScale).coerceAtLeast(0f)
+        val pictureWidth = (forcedSize?.width?.toFloat() ?: backedLayer.width * contentScale).coerceAtLeast(0f)
+        val pictureHeight = (forcedSize?.height?.toFloat() ?: backedLayer.height * contentScale).coerceAtLeast(0f)
         val intWidth = pictureWidth.toInt()
         val intHeight = pictureHeight.toInt()
 
@@ -645,19 +650,31 @@ actual open class SkiaLayer internal constructor(
     @Suppress("LeakingThis")
     private val fpsCounter = defaultFPSCounter(this)
 
-    private fun createDrawScope() = LayerDrawScope(
-        pixelGeometry = pixelGeometry,
-        layerWidth = width,
-        layerHeight = height,
-        scale = contentScale
-    )
+    private fun createDrawScope(forcedSize: Dimension?): LayerDrawScope {
+        return if (forcedSize != null) {
+            LayerDrawScope(
+                pixelGeometry = pixelGeometry,
+                scaledLayerWidth = forcedSize.width,
+                scaledLayerHeight = forcedSize.height
+            )
+        } else {
+            LayerDrawScope(
+                pixelGeometry = pixelGeometry,
+                layerWidth = width,
+                layerHeight = height,
+                scale = contentScale
+            )
+        }
+    }
 
-    internal inline fun inDrawScope(body: LayerDrawScope.() -> Unit) {
+    internal inline fun inDrawScope(body: LayerDrawScope.() -> Unit) = inDrawScope(null, body)
+
+    internal inline fun inDrawScope(forcedSize: Dimension?, body: LayerDrawScope.() -> Unit) {
         check(isEventDispatchThread()) { "Method should be called from AWT event dispatch thread" }
         check(!isDisposed) { "SkiaLayer is disposed" }
         try {
             fpsCounter?.tick()
-            with(createDrawScope()) {
+            with(createDrawScope(forcedSize)) {
                 body()
             }
         } catch (_: CancellationException) {

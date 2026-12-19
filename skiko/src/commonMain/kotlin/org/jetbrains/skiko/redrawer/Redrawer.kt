@@ -6,13 +6,19 @@ import org.jetbrains.skiko.hostOs
 import kotlin.time.TimeSource
 
 private val initialTime = TimeSource.Monotonic.markNow()
+internal fun renderTime() = initialTime.elapsedNow().inWholeNanoseconds
 
 internal interface Redrawer {
     fun dispose()
     fun needRender(throttledToVsync: Boolean)
     fun renderImmediately()
     fun syncBounds() = Unit
-    fun update(nanoTime: Long = initialTime.elapsedNow().inWholeNanoseconds)
+    fun update(nanoTime: Long = renderTime())
+
+    fun onPlatformComponentResized() {
+        syncBounds()
+        needRender(throttledToVsync = false)
+    }
     fun setVisible(isVisible: Boolean) = Unit
     val renderInfo: String
     fun isTransparentBackgroundSupported(): Boolean
