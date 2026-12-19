@@ -173,6 +173,7 @@ struct LiveResizeState {
     bool inSizeMoveLoop = false;    // WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE, which covers plain moves too
     bool liveResizeEngaged = false; // ...whereas this means an actual resize
     bool detached = false;          // uninstalled, but a proc we couldn't remove still needs us to forward; see below
+    bool normalizeFullClientCanvas = false; // narrowly admitted when AWT rounded outward on fractional DPI
 };
 
 static const wchar_t *kLiveResizeStateProp = L"SkikoLiveResizeState";
@@ -267,10 +268,59 @@ static SIZE enforcedChildSizeForResizeStep(SIZE pending, SIZE committed) {
     return { std::max(pending.cx, committed.cx), std::max(pending.cy, committed.cy) };
 }
 
-static void applyEnforcedChildSize(LiveResizeState *s) {
-    if (!s->contentHwnd) return;
-    SetWindowPos(s->contentHwnd, nullptr, 0, 0, s->enforcedChildSize.cx, s->enforcedChildSize.cy,
-                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+// Rects are compared in the frame's physical client space, not logical AWT sizes.
+static bool readClientMappedToFrame(HWND frame, HWND child, RECT *mapped) {
+    if (!GetClientRect(child, mapped)) return false;
+    SetLastError(ERROR_SUCCESS);
+    const int shift = MapWindowPoints(child, frame, reinterpret_cast<POINT *>(mapped), 2);
+    return shift != 0 || GetLastError() == ERROR_SUCCESS;
+}
+
+static bool knownFullClientCanvas(HWND frame, HWND child) {
+    const UINT dpi = GetDpiForWindow(frame);
+    wchar_t className[64] = {};
+    return dpi != 0 && dpi == GetDpiForWindow(child) && GetParent(child) == frame &&
+        GetClassNameW(child, className, ARRAYSIZE(className)) > 0 &&
+        lstrcmpW(className, L"SunAwtCanvas") == 0;
+}
+
+static bool coversClientWithSmallRounding(const RECT &client, const RECT &child) {
+    constexpr LONG maxRoundingPx = 2;
+    return child.left <= client.left && client.left - child.left <= maxRoundingPx &&
+        child.top <= client.top && client.top - child.top <= maxRoundingPx &&
+        child.right >= client.right && child.right - client.right <= maxRoundingPx &&
+        child.bottom >= client.bottom && child.bottom - client.bottom <= maxRoundingPx;
+}
+
+static bool applyEnforcedChildSize(LiveResizeState *s) {
+    if (!s->contentHwnd) return false;
+    const SIZE extent = s->enforcedChildSize;
+    if (extent.cx <= 0 || extent.cy <= 0) return false;
+    UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    if (!s->normalizeFullClientCanvas) {
+        SetWindowPos(s->contentHwnd, nullptr, 0, 0, extent.cx, extent.cy, flags | SWP_NOMOVE);
+        return true; // unchanged path for an exactly aligned child
+    }
+
+    if (!knownFullClientCanvas(s->frameHwnd, s->contentHwnd)) return false;
+    // The covered physical frame is drawn from (0,0). Do not leave the old
+    // negative canvas origin or stretch the new buffer through old overscan.
+    if (!SetWindowPos(s->contentHwnd, nullptr, 0, 0, extent.cx, extent.cy, flags)) return false;
+    RECT normalized{};
+    const RECT expected = { 0, 0, extent.cx, extent.cy };
+    if (!readClientMappedToFrame(s->frameHwnd, s->contentHwnd, &normalized) ||
+        !EqualRect(&normalized, &expected)) return false;
+    return true;
+}
+
+static void endLiveResizeOnGeometryFailure(LiveResizeState *s) {
+    // Hand the rest of this drag back to normal AWT instead of rendering into
+    // an unproven origin or leaving the async redrawer suppressed.
+    s->inSizeMoveLoop = false;
+    if (s->liveResizeEngaged) {
+        s->liveResizeEngaged = false;
+        javaOnLiveResizeEnded(s);
+    }
 }
 
 // DXGI clips the presented buffer to the child, so the child's size AT THE PRESENT bounds what reaches the screen.
@@ -287,6 +337,17 @@ static LRESULT CALLBACK LiveResizeContentWndProc(HWND hWnd, UINT msg, WPARAM wPa
         }
     }
     const LRESULT result = forwardToOriginal(s->originalContentProc, hWnd, msg, wParam, lParam);
+    if (msg == WM_WINDOWPOSCHANGING && s->liveResizeEngaged && s->normalizeFullClientCanvas &&
+        GetParent(hWnd) == s->frameHwnd) {
+        auto *p = reinterpret_cast<WINDOWPOS *>(lParam);
+        // Keep async AWT layout from putting the rounding overhang back.
+        p->x = p->y = 0;
+        p->flags &= ~SWP_NOMOVE;
+        if (!(p->flags & SWP_NOSIZE)) {
+            p->cx = s->enforcedChildSize.cx;
+            p->cy = s->enforcedChildSize.cy;
+        }
+    }
     if (msg == WM_WINDOWPOSCHANGED && s->liveResizeEngaged) {
         // AWT can leave a stale child region during live resize, causing visual artifacts.
         SetWindowRgn(hWnd, nullptr, FALSE);
@@ -308,6 +369,12 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             s->liveResizeEngaged = false;
             RECT rc; GetClientRect(hWnd, &rc);
             const SIZE clientSize = { rc.right - rc.left, rc.bottom - rc.top };
+            if (s->normalizeFullClientCanvas) {
+                RECT child{};
+                if (!knownFullClientCanvas(hWnd, s->contentHwnd) ||
+                    !readClientMappedToFrame(hWnd, s->contentHwnd, &child) ||
+                    !coversClientWithSmallRounding(rc, child)) s->inSizeMoveLoop = false;
+            }
             s->enforcedChildSize = enforcedChildSizeForResizeStep(clientSize, clientSize);
             s->lastFrameClientSize = clientSize;
             break;
@@ -322,7 +389,14 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             {
                 if (!s->liveResizeEngaged)
                 {
+                    // On this toolkit-thread message, validate the exact new
+                    // origin while AWT can still fall back to its usual path.
+                    if (s->normalizeFullClientCanvas && !applyEnforcedChildSize(s)) {
+                        endLiveResizeOnGeometryFailure(s);
+                        return r;
+                    }
                     s->liveResizeEngaged = true;
+                    if (s->normalizeFullClientCanvas) SetWindowRgn(s->contentHwnd, nullptr, FALSE);
                     javaOnLiveResizeStarted(s); // must quiesce the async EDT renders before the first render here
                 }
                 NCCALCSIZE_PARAMS *p = (NCCALCSIZE_PARAMS *)lParam;
@@ -334,8 +408,11 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
                     { committed.right - committed.left, committed.bottom - committed.top }
                 );
                 s->lastFrameClientSize = pendingSize;
-                applyEnforcedChildSize(s);
-                javaDrawFrameWhileLiveResizing(s, /*isResizeFrame*/ true);
+                if (applyEnforcedChildSize(s)) {
+                    javaDrawFrameWhileLiveResizing(s, /*isResizeFrame*/ true);
+                } else {
+                    endLiveResizeOnGeometryFailure(s);
+                }
             }
             return r;
         }
@@ -346,9 +423,12 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             // (both tried). Only WM_PAINT sits below input and so cannot starve the drag. needRender re-arms it by
             // invalidating the frame.
             if (s->inSizeMoveLoop && s->liveResizeEngaged && !isPumpingEdt()) {
-                ValidateRect(hWnd, nullptr); // before rendering, so the re-arm below isn't cleared
                 // A hold is where Swing's async doLayout lands, so the size has to be re-asserted here too.
-                applyEnforcedChildSize(s);
+                if (!applyEnforcedChildSize(s)) {
+                    endLiveResizeOnGeometryFailure(s);
+                    break;
+                }
+                ValidateRect(hWnd, nullptr); // before rendering, so the re-arm below isn't cleared
                 javaDrawFrameWhileLiveResizing(s, /*isResizeFrame*/ false);
                 return 0;
             }
@@ -360,8 +440,8 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
                 // Ensure the client size is correct when exiting live resize mode
                 if (s->contentHwnd) {
                     RECT rc; GetClientRect(hWnd, &rc);
-                    SetWindowPos(s->contentHwnd, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
-                                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                    s->enforcedChildSize = { rc.right - rc.left, rc.bottom - rc.top };
+                    applyEnforcedChildSize(s);
                 }
                 javaOnLiveResizeEnded(s);
             }
@@ -792,15 +872,17 @@ extern "C"
         if (!top || !content || top == content || GetAncestor(content, GA_ROOT) != top ||
             GetWindowThreadProcessId(top, nullptr) != GetWindowThreadProcessId(content, nullptr)) return 0;
         RECT client{}, child{};
-        if (!GetClientRect(top, &client) || !GetClientRect(content, &child)) return 0;
+        if (!GetClientRect(top, &client) || !readClientMappedToFrame(top, content, &child)) return 0;
         if (client.right <= 0 || client.bottom <= 0) return 0;
-        MapWindowPoints(content, top, reinterpret_cast<POINT *>(&child), 2);
-        if (!EqualRect(&client, &child)) return 0;
+        const bool normalize = !EqualRect(&client, &child);
+        if (normalize && (!knownFullClientCanvas(top, content) ||
+                          !coversClientWithSmallRounding(client, child))) return 0;
         if (liveResizeStateFor(top)) return 0; // a second install would capture our own proc and recurse forever
 
         LiveResizeState *state = new LiveResizeState();
         state->frameHwnd = top;
         state->contentHwnd = content;
+        state->normalizeFullClientCanvas = normalize;
         state->redrawer = env->NewGlobalRef(redrawer);
         state->originalProc = installWndProcHook(top, state, LiveResizeWndProc);
         state->originalContentProc = installWndProcHook(state->contentHwnd, state, LiveResizeContentWndProc);
